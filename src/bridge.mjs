@@ -11,6 +11,7 @@ import {
   GroupCoalescer,
   cleanReplyText,
   extractMentionedHandles,
+  extractReactionDirective,
   formatMembersSummary,
   formatRoomContext,
   isInternalNotice,
@@ -62,6 +63,8 @@ export function loadConfigFromEnv(env = process.env) {
     channelMode,
     autoJoinThreads: String(env.BBCHAT_AUTO_JOIN_THREADS || "true").toLowerCase() !== "false",
     groupDebounceMs: Math.max(0, Number.parseInt(env.BBCHAT_GROUP_DEBOUNCE_MS || "2500", 10) || 2500),
+    typingHoldMaxMs: Math.max(0, Number.parseInt(env.BBCHAT_TYPING_HOLD_MAX_MS || "8000", 10) || 8000),
+    initialJitterMaxMs: Math.max(0, Number.parseInt(env.BBCHAT_GROUP_JITTER_MS || "600", 10) || 600),
     maxBurstReplies: Math.max(0, Number.parseInt(env.BBCHAT_MAX_BURST_REPLIES || "4", 10) || 4),
     historyLimit: Math.max(1, Number.parseInt(env.BBCHAT_HISTORY_LIMIT || "15", 10) || 15),
     replyMode: String(env.BBCHAT_REPLY_MODE || "thread").toLowerCase() === "channel" ? "channel" : "thread",
@@ -101,8 +104,46 @@ export async function startBridge(cfg) {
   const backfilledRooms = new Set();
   const initializedSessions = new Map();
   const roomQueues = new Map();
+  const peerTyping = new Map();
 
   const burstGuard = new BurstGuard(cfg.maxBurstReplies, 60_000);
+
+  function sendTyping(channelId, threadRootId = null) {
+    try {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "typing", channel_id: channelId, thread_root_id: threadRootId || null }));
+      }
+    } catch {}
+  }
+
+  function recordPeerTyping(channelId, threadRootId, userId) {
+    if (!channelId || !userId || (selfUser && userId === selfUser.id)) return;
+    const roomKey = threadRootId ? `${channelId}:thread:${threadRootId}` : channelId;
+    const map = peerTyping.get(roomKey) || new Map();
+    map.set(String(userId), Date.now() + 5500);
+    peerTyping.set(roomKey, map);
+  }
+
+  function clearPeerTyping(roomKey, userId) {
+    const map = peerTyping.get(roomKey);
+    if (!map) return;
+    map.delete(String(userId));
+    if (map.size === 0) peerTyping.delete(roomKey);
+  }
+
+  function isPeerTypingInRoom(roomKey) {
+    const map = peerTyping.get(roomKey);
+    if (!map) return false;
+    const now = Date.now();
+    for (const [uid, exp] of map.entries()) {
+      if (exp <= now) map.delete(uid);
+    }
+    if (map.size === 0) {
+      peerTyping.delete(roomKey);
+      return false;
+    }
+    return true;
+  }
 
   async function api(method, route, body = undefined) {
     const res = await fetch(`${cfg.bbchatUrl}${route}`, {
@@ -247,10 +288,37 @@ export async function startBridge(cfg) {
         });
 
     const started = Date.now();
-    const { threadId, reply } = await codex.promptRoom(roomKey, promptText);
+    coalescer.markBusy(roomKey);
+    sendTyping(channelId, targetThread);
+    const typingInterval = setInterval(() => sendTyping(channelId, targetThread), 4000);
+    let threadId = "";
+    let reply = "";
+    try {
+      const out = await codex.promptRoom(roomKey, promptText);
+      threadId = out.threadId;
+      reply = out.reply;
+    } finally {
+      clearInterval(typingInterval);
+      coalescer.markIdle(roomKey);
+    }
     const durationMs = Date.now() - started;
     if (!isDirect) {
       initializedSessions.set(roomKey, membersSig);
+    }
+
+    const { reaction, remainingText } = extractReactionDirective(reply);
+    if (reaction && latest.msgId) {
+      try {
+        await api("POST", `/v1/messages/${encodeURIComponent(latest.msgId)}/reactions`, {
+          emoji: reaction.emoji,
+          shortcode: reaction.shortcode,
+        });
+        logInfo("delivered reaction", { channelId, threadId, msgId: latest.msgId, emoji: reaction.emoji, durationMs });
+      } catch (err) {
+        logWarn("failed to deliver reaction", { msgId: latest.msgId, err: String(err) });
+      }
+      if (!remainingText || isSilentNoReply(remainingText)) return;
+      reply = remainingText;
     }
 
     if (isSilentNoReply(reply)) {
@@ -304,9 +372,13 @@ export async function startBridge(cfg) {
     });
   }
 
-  const coalescer = new GroupCoalescer(cfg.groupDebounceMs, (roomKey, items) => {
-    void enqueueRoom(roomKey, () => processBatch(roomKey, items));
-  });
+  const coalescer = new GroupCoalescer(
+    cfg.groupDebounceMs,
+    (roomKey, items) => {
+      void enqueueRoom(roomKey, () => processBatch(roomKey, items));
+    },
+    { typingHoldMaxMs: cfg.typingHoldMaxMs, isPeerTyping: isPeerTypingInRoom, initialJitterMaxMs: cfg.initialJitterMaxMs },
+  );
 
   function shouldWake(ch, threadRootId, mentioned) {
     const kind = String(ch.kind || "public");
@@ -361,11 +433,12 @@ export async function startBridge(cfg) {
 
     const isDirect = String(ch.kind) === "direct";
     const roomKey = threadRootId ? `${channelId}:thread:${threadRootId}` : channelId;
+    clearPeerTyping(roomKey, authorId);
 
     if (isDirect) {
       void enqueueRoom(roomKey, () => processBatch(roomKey, [item]));
     } else {
-      coalescer.push(roomKey, item);
+      coalescer.push(roomKey, item, { urgent: mentioned });
     }
   }
 
@@ -427,6 +500,12 @@ export async function startBridge(cfg) {
         if (et === "message_created" && payload.message) {
           void handleInbound(payload.message).catch((err) =>
             logError("handleInbound failed", { err: String(err) }),
+          );
+        } else if (et === "typing_started" && payload.channel_id && payload.user_id) {
+          recordPeerTyping(
+            String(payload.channel_id),
+            payload.thread_root_id ? String(payload.thread_root_id) : null,
+            String(payload.user_id),
           );
         } else if (et === "channel_upserted" && payload.channel?.id) {
           channelsById.set(String(payload.channel.id), payload.channel);

@@ -8,6 +8,53 @@ export const MAX_INLINE_MEMBERS = 20;
 const NO_REPLY_RE =
   /^\s*(?:[`*_~]*)(?:\[\[\s*NO_REPLY\s*\]\]|\[\s*NO_REPLY\s*\]|NO_REPLY|<\s*no_reply\s*\/?>|\[\s*no\s+reply(?:\s+sent|\s+needed)?\s*\]|\(\s*no\s+reply(?:\s+sent|\s+needed)?\s*\)|no\s+reply\s+needed\.?)(?:[`*_~]*)\s*$/i;
 
+const REACT_DIRECTIVE_RE = /\[\[\s*REACT\s*:\s*([^\]]+?)\s*\]\]/gi;
+
+const EMOJI_TO_SHORTCODE = {
+  "👍": "thumbsup",
+  "👎": "thumbsdown",
+  "✅": "white_check_mark",
+  "🔥": "fire",
+  "🎉": "tada",
+  "❤️": "heart",
+  "❤": "heart",
+  "👀": "eyes",
+  "🚀": "rocket",
+  "🙌": "raised_hands",
+  "💡": "bulb",
+  "👏": "clap",
+  "😄": "smile",
+  "🤔": "thinking_face",
+};
+
+const SHORTCODE_TO_EMOJI = Object.fromEntries(
+  Object.entries(EMOJI_TO_SHORTCODE).map(([emoji, sc]) => [sc, emoji]),
+);
+
+export function extractReactionDirective(raw) {
+  const cleaned = cleanReplyText(raw);
+  if (!cleaned) return { reaction: null, remainingText: "" };
+  let reaction = null;
+  const stripped = cleaned
+    .replace(REACT_DIRECTIVE_RE, (_m, token) => {
+      if (!reaction) {
+        const val = String(token || "").trim().replace(/^:|:$/g, "");
+        if (val) {
+          if (EMOJI_TO_SHORTCODE[val]) {
+            reaction = { emoji: val, shortcode: EMOJI_TO_SHORTCODE[val] };
+          } else {
+            const sc = val.toLowerCase().replace(/\s+/g, "_");
+            reaction = { emoji: SHORTCODE_TO_EMOJI[sc] || "👍", shortcode: sc };
+          }
+        }
+      }
+      return "";
+    })
+    .replace(/^`+\s*`+$/g, "")
+    .trim();
+  return { reaction, remainingText: stripped };
+}
+
 const INTERNAL_NOTICE_PREFIXES = [
   "⚡ interrupting current task",
   "↪ redirected current run",
@@ -360,47 +407,90 @@ export function parseCodexJsonl(stdout) {
   return { threadId, reply: reply.trim(), error };
 }
 
-/** Leading-edge + trailing group coalescer (0 ms first message, batches rapid peer replies). */
+/** Leading-edge + trailing, typing-aware & busy-aware group coalescer. */
 export class GroupCoalescer {
-  constructor(debounceMs, onFlush) {
+  constructor(
+    debounceMs,
+    onFlush,
+    { typingHoldMaxMs = 8000, typingStepMs = 1500, isPeerTyping = null, initialJitterMaxMs = 0 } = {},
+  ) {
     this.debounceMs = Math.max(0, Number(debounceMs) || 0);
     this.onFlush = onFlush;
+    this.typingHoldMaxMs = Math.max(this.debounceMs, Number(typingHoldMaxMs) || 8000);
+    this.typingStepMs = Math.max(25, Number(typingStepMs) || 1500);
+    this.isPeerTyping = typeof isPeerTyping === "function" ? isPeerTyping : null;
+    this.initialJitterMaxMs = Math.max(0, Number(initialJitterMaxMs) || 0);
     this.lastFlushAt = new Map();
     this.buffers = new Map();
     this.timers = new Map();
+    this.firstBufferedAt = new Map();
+    this.busy = new Set();
   }
 
-  push(key, item) {
-    if (this.debounceMs === 0) {
+  markBusy(key) {
+    this.busy.add(key);
+  }
+
+  markIdle(key) {
+    this.busy.delete(key);
+    this.lastFlushAt.set(key, Date.now());
+    const buf = this.buffers.get(key);
+    if (buf && buf.length > 0 && !this.timers.has(key)) {
+      this.#schedule(key, this.debounceMs);
+    }
+  }
+
+  push(key, item, { urgent = false } = {}) {
+    if (this.debounceMs === 0 && !this.busy.has(key)) {
       void this.onFlush(key, [item]);
       return;
     }
     const now = Date.now();
     const last = this.lastFlushAt.get(key) ?? 0;
     const hasPending = this.timers.has(key);
-
-    if (!hasPending && now - last >= this.debounceMs) {
+    if (!this.busy.has(key) && !hasPending && (urgent || now - last >= this.debounceMs)) {
       this.lastFlushAt.set(key, now);
       void this.onFlush(key, [item]);
       return;
     }
 
+    this.#buffer(key, item, now);
+    if (!this.busy.has(key)) {
+      this.#schedule(key, urgent ? Math.min(250, this.debounceMs) : this.debounceMs);
+    }
+  }
+
+  #buffer(key, item, now) {
     const buf = this.buffers.get(key) ?? [];
+    if (buf.length === 0) this.firstBufferedAt.set(key, now);
     buf.push(item);
     this.buffers.set(key, buf);
+  }
 
+  #schedule(key, delayMs, allowEarlyTypingCheck = false) {
     const existing = this.timers.get(key);
     if (existing) clearTimeout(existing);
-
     const timer = setTimeout(() => {
       this.timers.delete(key);
+      if (this.busy.has(key)) return;
       const items = this.buffers.get(key) ?? [];
-      this.buffers.delete(key);
-      if (items.length > 0) {
-        this.lastFlushAt.set(key, Date.now());
-        void this.onFlush(key, items);
+      if (items.length === 0) {
+        this.firstBufferedAt.delete(key);
+        return;
       }
-    }, this.debounceMs);
+      const now = Date.now();
+      const waited = now - (this.firstBufferedAt.get(key) ?? now);
+      if (this.isPeerTyping?.(key) && waited < this.typingHoldMaxMs) {
+        const remaining = this.typingHoldMaxMs - waited;
+        const step = allowEarlyTypingCheck ? Math.min(this.debounceMs, remaining) : Math.min(this.typingStepMs, remaining);
+        this.#schedule(key, Math.max(25, step));
+        return;
+      }
+      this.buffers.delete(key);
+      this.firstBufferedAt.delete(key);
+      this.lastFlushAt.set(key, Date.now());
+      void this.onFlush(key, items);
+    }, delayMs);
     this.timers.set(key, timer);
   }
 
@@ -408,6 +498,8 @@ export class GroupCoalescer {
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     this.buffers.clear();
+    this.firstBufferedAt.clear();
+    this.busy.clear();
   }
 }
 
