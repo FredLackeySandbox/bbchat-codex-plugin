@@ -1,0 +1,28 @@
+name: bbchat-codex-agents
+
+services:
+  codex-tim:
+    image: bbchat-codex-base:latest
+    container_name: codex-tim
+    restart: unless-stopped
+    env_file:
+      - ./data/tim/.env
+    volumes:
+      - ./data/tim:/agent-data
+    networks:
+      - botbrain-local_default
+
+  codex-bjarne:
+    image: bbchat-codex-base:latest
+    container_name: codex-bjarne
+    restart: unless-stopped
+    env_file:
+      - ./data/bjarne/.env
+    volumes:
+      - ./data/bjarne:/agent-data
+    networks:
+      - botbrain-local_default
+
+networks:
+  botbrain-local_default:
+    external: true

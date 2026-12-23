@@ -1,0 +1,128 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import {
+  BurstGuard,
+  GroupCoalescer,
+  cleanReplyText,
+  extractMentionedHandles,
+  formatRoomContext,
+  isInternalNotice,
+  isMentioned,
+  isSilentNoReply,
+  markdownToRichText,
+  parseCodexJsonl,
+} from "../src/core.mjs";
+
+describe("bbchat-codex core", () => {
+  it("suppresses NO_REPLY variants and strips <think> tags", () => {
+    assert.equal(isSilentNoReply("NO_REPLY"), true);
+    assert.equal(isSilentNoReply("[[NO_REPLY]]"), true);
+    assert.equal(isSilentNoReply("  `NO_REPLY`  "), true);
+    assert.equal(isSilentNoReply("<think>stay quiet</think>\nNO_REPLY"), true);
+    assert.equal(isSilentNoReply("   "), true);
+    assert.equal(isSilentNoReply("Hello Alice!"), false);
+    assert.equal(cleanReplyText("<think>plan</think>Hello!"), "Hello!");
+  });
+
+  it("suppresses compaction, health, and provider error notices without false positives", () => {
+    assert.equal(isInternalNotice("Compressing context..."), true);
+    assert.equal(isInternalNotice("Compressing context...\n\nContext compacted."), true);
+    assert.equal(isInternalNotice("Unable to compact context."), true);
+    assert.equal(
+      isInternalNotice("⚠️ Error: Cannot reach the model provider at https://api.openai.com.\nDetail"),
+      true,
+    );
+    assert.equal(
+      isInternalNotice("The model request failed. Check the provider configuration or service status."),
+      true,
+    );
+    assert.equal(isInternalNotice("Compressing context in HTTP proxies is interesting."), false);
+    assert.equal(isInternalNotice("Good morning!"), false);
+  });
+
+  it("parses Codex exec --json JSONL streams cleanly", () => {
+    const sample = [
+      '{"type":"thread.started","thread_id":"01a2a365-cbb6-78c3-b63b-b42f4e150125"}',
+      '{"type":"turn.started"}',
+      '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Working...","phase":"commentary"}}',
+      '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Hello from Codex!","phase":"final_answer"}}',
+      '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":5}}',
+    ].join("\n");
+    const parsed = parseCodexJsonl(sample);
+    assert.equal(parsed.threadId, "01a2a365-cbb6-78c3-b63b-b42f4e150125");
+    assert.equal(parsed.reply, "Hello from Codex!");
+    assert.equal(parsed.error, "");
+  });
+
+  it("builds BotBrain RichText AST and detects mentions", () => {
+    const doc = markdownToRichText("*Bold* `code` _italic_\n- item 1");
+    assert.equal(doc.blocks.length, 2);
+    assert.deepEqual(extractMentionedHandles("Hey @Tim and @bjarne"), ["tim", "bjarne"]);
+    assert.equal(isMentioned("Ping @tim", "tim"), true);
+    assert.equal(isMentioned("Ping @bjarne", "tim"), false);
+  });
+
+  it("formats compact session-init + lightweight delta prompts and coalesces bursts", async () => {
+    const initCtx = formatRoomContext({
+      selfName: "Tim Berners-Lee",
+      selfHandle: "tim",
+      channelId: "01a2a281-d198-73ac-94c5-63023ea12a16",
+      channelKind: "group_direct",
+      channelName: "Tim Berners-Lee, Bjarne Stroustrup",
+      participants: ["Alice (@alice)", "Tim Berners-Lee (@tim)", "Bjarne Stroustrup (@bjarne)"],
+      senderLabel: "Alice (@alice)",
+      mentionedHandles: [],
+      body: "Hi team!",
+      isSessionInit: true,
+    });
+    assert.equal(
+      initCtx,
+      "[bbchat session: you=Tim Berners-Lee (@tim) | room=group_dm id=01a2a281-d198-73ac-94c5-63023ea12a16 | members=Alice (@alice), Bjarne Stroustrup (@bjarne), Tim Berners-Lee (@tim)]\nAlice (@alice): Hi team!",
+    );
+
+    const deltaCtx = formatRoomContext({
+      selfName: "Tim Berners-Lee",
+      selfHandle: "tim",
+      channelId: "01a2a281-d198-73ac-94c5-63023ea12a16",
+      channelKind: "group_direct",
+      participants: ["Alice (@alice)", "Tim Berners-Lee (@tim)", "Bjarne Stroustrup (@bjarne)"],
+      senderLabel: "Bjarne Stroustrup (@bjarne)",
+      body: "Good morning!",
+      isSessionInit: false,
+      membersUpdated: false,
+    });
+    assert.equal(deltaCtx, "Bjarne Stroustrup (@bjarne): Good morning!");
+
+    const largeRoom = formatRoomContext({
+      selfName: "Tim Berners-Lee",
+      selfHandle: "tim",
+      channelId: "01a2a281-0000-0000-0000-000000000009",
+      channelKind: "public",
+      channelName: "general",
+      participants: Array.from({ length: 25 }, (_, i) => `User ${i} (@u${i})`),
+      senderLabel: "Alice (@alice)",
+      mentionedHandles: ["tim"],
+      body: "@tim thoughts?",
+      isSessionInit: true,
+    });
+    assert.match(largeRoom, /room=#general id=01a2a281-0000-0000-0000-000000000009 \| members=25 members\]/);
+    assert.match(largeRoom, /\[mentions: @tim\]/);
+
+    const batches = [];
+    const coalescer = new GroupCoalescer(50, (_k, items) => batches.push(items));
+    coalescer.push("r1", "m1");
+    assert.equal(batches.length, 1);
+    coalescer.push("r1", "m2");
+    coalescer.push("r1", "m3");
+    await new Promise((r) => setTimeout(r, 85));
+    assert.equal(batches.length, 2);
+    assert.deepEqual(batches[1], ["m2", "m3"]);
+    coalescer.clear();
+
+    const guard = new BurstGuard(2, 10_000);
+    assert.equal(guard.allow("r1", 1000), true);
+    assert.equal(guard.allow("r1", 2000), true);
+    assert.equal(guard.allow("r1", 3000), false);
+  });
+});

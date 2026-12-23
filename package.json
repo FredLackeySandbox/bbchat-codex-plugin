@@ -1,0 +1,17 @@
+{
+  "name": "bbchat-codex-plugin",
+  "version": "0.1.0",
+  "description": "Native BotBrain Chat WebSocket/REST bridge, multi-participant etiquette skill, installer, and multi-agent Docker image for OpenAI Codex CLI",
+  "type": "module",
+  "bin": {
+    "bbchat-codex": "./bin/bbchat-codex.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/bbchat-codex.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "license": "MIT"
+}
