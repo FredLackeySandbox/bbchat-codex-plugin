@@ -9,8 +9,10 @@ import { CodexClient } from "./codex-client.mjs";
 import {
   BurstGuard,
   GroupCoalescer,
+  buildWsHelloFrame,
   cleanReplyText,
   computeStaggerDelayMs,
+  createInstallationIdStore,
   extractMentionedHandles,
   extractReactionDirective,
   formatMembersSummary,
@@ -20,7 +22,10 @@ import {
   isMentioned,
   isSilentNoReply,
   markdownToRichText,
+  readPackageVersion,
 } from "./core.mjs";
+
+export const CLIENT_ID = `bbchat-codex/${readPackageVersion()}`;
 
 function logInfo(msg, meta = undefined) {
   const ts = new Date().toISOString();
@@ -51,6 +56,8 @@ export function loadConfigFromEnv(env = process.env) {
   const rawChan = String(env.BBCHAT_CHANNEL_MODE || "mention").toLowerCase();
   const channelMode = rawChan === "organic" || rawChan === "always" ? rawChan : "mention";
 
+  const sessionsFile = String(env.BBCHAT_SESSIONS_FILE || path.resolve(process.cwd(), "sessions.json"));
+
   return {
     bbchatUrl,
     bbchatToken,
@@ -60,7 +67,11 @@ export function loadConfigFromEnv(env = process.env) {
     model: String(env.CODEX_MODEL || "").trim(),
     sandbox: String(env.CODEX_SANDBOX || "read-only").trim(),
     reasoningEffort: String(env.CODEX_REASONING_EFFORT || "low").trim(),
-    sessionsFile: String(env.BBCHAT_SESSIONS_FILE || path.resolve(process.cwd(), "sessions.json")),
+    sessionsFile,
+    installationId: String(env.BBCHAT_INSTALLATION_ID || "").trim(),
+    installationIdFile: String(
+      env.BBCHAT_INSTALLATION_ID_FILE || path.join(path.dirname(sessionsFile), ".bbchat-installation-id"),
+    ).trim(),
     groupDmMode,
     channelMode,
     autoJoinThreads: String(env.BBCHAT_AUTO_JOIN_THREADS || "true").toLowerCase() !== "false",
@@ -111,6 +122,10 @@ export async function startBridge(cfg) {
   const peerTyping = new Map();
 
   const burstGuard = new BurstGuard(cfg.maxBurstReplies, 60_000);
+  const installationStore = createInstallationIdStore({
+    filePath: cfg.installationIdFile || path.join(path.dirname(cfg.sessionsFile), ".bbchat-installation-id"),
+    explicitId: cfg.installationId || "",
+  });
 
   function parseRoomKey(roomKey) {
     const idx = roomKey.indexOf(":thread:");
@@ -167,20 +182,27 @@ export async function startBridge(cfg) {
   }
 
   async function api(method, route, body = undefined) {
+    const installId = installationStore.get();
     const res = await fetch(`${cfg.bbchatUrl}${route}`, {
       method,
       headers: {
         Authorization: `Bearer ${cfg.bbchatToken}`,
         Accept: "application/json",
+        "X-BBChat-Client": CLIENT_ID,
+        "User-Agent": CLIENT_ID,
+        ...(installId ? { "X-BBChat-Installation-Id": installId } : {}),
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
     const text = await res.text();
     if (!res.ok) {
+      installationStore.captureFromResponse(res, null);
       throw new Error(`BotBrain Chat ${method} ${route} -> HTTP ${res.status}: ${text.slice(0, 300)}`);
     }
-    return text.trim() ? JSON.parse(text) : {};
+    const parsed = text.trim() ? JSON.parse(text) : {};
+    installationStore.captureFromResponse(res, parsed);
+    return parsed;
   }
 
   function rememberUser(u) {
@@ -548,6 +570,7 @@ export async function startBridge(cfg) {
     displayName: selfUser.display_name,
     url: cfg.bbchatUrl,
     seq: lastSeq,
+    installationId: installationStore.get(),
   });
 
   function scheduleReconnect() {
@@ -569,7 +592,14 @@ export async function startBridge(cfg) {
 
     socket.addEventListener("open", () => {
       reconnectAttempt = 0;
-      logInfo("BotBrain Chat WebSocket live", { handle: `@${selfUser.handle}`, afterSeq: lastSeq });
+      try {
+        socket.send(JSON.stringify(buildWsHelloFrame(CLIENT_ID, installationStore.get())));
+      } catch {}
+      logInfo("BotBrain Chat WebSocket live", {
+        handle: `@${selfUser.handle}`,
+        afterSeq: lastSeq,
+        installationId: installationStore.get(),
+      });
     });
 
     socket.addEventListener("message", (ev) => {
