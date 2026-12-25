@@ -5,8 +5,10 @@ import {
   BurstGuard,
   GroupCoalescer,
   cleanReplyText,
+  computeStaggerDelayMs,
   extractMentionedHandles,
   formatRoomContext,
+  isDirectMention,
   isInternalNotice,
   isMentioned,
   isSilentNoReply,
@@ -55,12 +57,51 @@ describe("bbchat-codex core", () => {
     assert.equal(parsed.error, "");
   });
 
-  it("builds BotBrain RichText AST and detects mentions", () => {
+  it("builds BotBrain RichText AST and distinguishes direct vs broadcast mentions", () => {
     const doc = markdownToRichText("*Bold* `code` _italic_\n- item 1");
     assert.equal(doc.blocks.length, 2);
     assert.deepEqual(extractMentionedHandles("Hey @Tim and @bjarne"), ["tim", "bjarne"]);
+    assert.equal(isDirectMention("Ping @tim", "tim"), true);
+    assert.equal(isDirectMention("Ping", "tim", { user_id: "u-1" }, "u-1"), true);
+    assert.equal(isDirectMention("Ping @here", "tim"), false);
+    assert.equal(isDirectMention("Ping @channel", "tim"), false);
+    assert.equal(isDirectMention("Ping @everyone", "tim"), false);
     assert.equal(isMentioned("Ping @tim", "tim"), true);
+    assert.equal(isMentioned("Ping @here", "tim"), true);
     assert.equal(isMentioned("Ping @bjarne", "tim"), false);
+  });
+
+  it("computes stagger delays and renders Read-the-Room roomUpdateLines & activeTypers", () => {
+    assert.equal(computeStaggerDelayMs({ isDirect: true, isDirectMention: false }), 0);
+    assert.equal(computeStaggerDelayMs({ isDirect: false, isDirectMention: true }), 0);
+    assert.equal(
+      computeStaggerDelayMs({ isDirect: false, isDirectMention: false, recentlyParticipated: true, random: () => 0 }),
+      1200,
+    );
+    assert.equal(
+      computeStaggerDelayMs({ isDirect: false, isDirectMention: false, recentlyParticipated: true, random: () => 1 }),
+      3500,
+    );
+    assert.equal(
+      computeStaggerDelayMs({ isDirect: false, isDirectMention: false, recentlyParticipated: false, random: () => 0.5 }),
+      6000,
+    );
+
+    const updatedCtx = formatRoomContext({
+      selfName: "Tim Berners-Lee",
+      selfHandle: "tim",
+      channelId: "ch-1",
+      channelKind: "group_direct",
+      senderLabel: "Alice (@alice)",
+      body: "Hello everyone!",
+      roomUpdateLines: ["- Bjarne Stroustrup (@bjarne): Hello Alice!"],
+      activeTypers: ["Dennis Ritchie (@dennis)"],
+      isSessionInit: false,
+    });
+    assert.match(updatedCtx, /\[room activity while you waited\]/);
+    assert.match(updatedCtx, /- Bjarne Stroustrup \(@bjarne\): Hello Alice!/);
+    assert.match(updatedCtx, /\[etiquette check: if a teammate already covered this, react with \[\[REACT:👍\]\] or output NO_REPLY instead of repeating them\.\]/);
+    assert.match(updatedCtx, /\[currently typing: Dennis Ritchie \(@dennis\)\]/);
   });
 
   it("formats compact session-init + lightweight delta prompts and coalesces bursts", async () => {
@@ -110,12 +151,21 @@ describe("bbchat-codex core", () => {
     assert.match(largeRoom, /\[mentions: @tim\]/);
 
     const batches = [];
-    const coalescer = new GroupCoalescer(50, (_k, items) => batches.push(items));
-    coalescer.push("r1", "m1");
+    let peerTyping = true;
+    const coalescer = new GroupCoalescer(50, (_k, items) => batches.push(items), {
+      typingHoldMaxMs: 250,
+      typingStepMs: 30,
+      isPeerTyping: async () => peerTyping,
+    });
+    coalescer.push("r1", "m1", { urgent: true, delayMs: 0 });
     assert.equal(batches.length, 1);
-    coalescer.push("r1", "m2");
-    coalescer.push("r1", "m3");
-    await new Promise((r) => setTimeout(r, 85));
+    coalescer.push("r2", "m2", { urgent: false, delayMs: 40 });
+    coalescer.push("r2", "m3", { urgent: false, delayMs: 40 });
+    assert.equal(batches.length, 1);
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(batches.length, 1);
+    peerTyping = false;
+    await new Promise((r) => setTimeout(r, 90));
     assert.equal(batches.length, 2);
     assert.deepEqual(batches[1], ["m2", "m3"]);
     coalescer.clear();

@@ -10,10 +10,12 @@ import {
   BurstGuard,
   GroupCoalescer,
   cleanReplyText,
+  computeStaggerDelayMs,
   extractMentionedHandles,
   extractReactionDirective,
   formatMembersSummary,
   formatRoomContext,
+  isDirectMention,
   isInternalNotice,
   isMentioned,
   isSilentNoReply,
@@ -63,8 +65,9 @@ export function loadConfigFromEnv(env = process.env) {
     channelMode,
     autoJoinThreads: String(env.BBCHAT_AUTO_JOIN_THREADS || "true").toLowerCase() !== "false",
     groupDebounceMs: Math.max(0, Number.parseInt(env.BBCHAT_GROUP_DEBOUNCE_MS || "2500", 10) || 2500),
-    typingHoldMaxMs: Math.max(0, Number.parseInt(env.BBCHAT_TYPING_HOLD_MAX_MS || "8000", 10) || 8000),
-    initialJitterMaxMs: Math.max(0, Number.parseInt(env.BBCHAT_GROUP_JITTER_MS || "600", 10) || 600),
+    typingHoldMaxMs: Math.max(0, Number.parseInt(env.BBCHAT_TYPING_HOLD_MAX_MS || "20000", 10) || 20000),
+    staggerMinMs: Math.max(0, Number.parseInt(env.BBCHAT_STAGGER_MIN_MS || "2000", 10) || 2000),
+    staggerMaxMs: Math.max(0, Number.parseInt(env.BBCHAT_STAGGER_MAX_MS || "10000", 10) || 10000),
     maxBurstReplies: Math.max(0, Number.parseInt(env.BBCHAT_MAX_BURST_REPLIES || "4", 10) || 4),
     historyLimit: Math.max(1, Number.parseInt(env.BBCHAT_HISTORY_LIMIT || "15", 10) || 15),
     replyMode: String(env.BBCHAT_REPLY_MODE || "thread").toLowerCase() === "channel" ? "channel" : "thread",
@@ -101,6 +104,7 @@ export async function startBridge(cfg) {
   const channelsById = new Map();
   const dedupIds = new Set();
   const participatedThreads = new Set();
+  const lastSpokeAt = new Map();
   const backfilledRooms = new Set();
   const initializedSessions = new Map();
   const roomQueues = new Map();
@@ -108,10 +112,20 @@ export async function startBridge(cfg) {
 
   const burstGuard = new BurstGuard(cfg.maxBurstReplies, 60_000);
 
+  function parseRoomKey(roomKey) {
+    const idx = roomKey.indexOf(":thread:");
+    if (idx === -1) return { channelId: roomKey, threadRootId: null };
+    return { channelId: roomKey.slice(0, idx), threadRootId: roomKey.slice(idx + 8) || null };
+  }
+
   function sendTyping(channelId, threadRootId = null) {
     try {
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "typing", channel_id: channelId, thread_root_id: threadRootId || null }));
+      } else {
+        void api("POST", `/v1/channels/${encodeURIComponent(channelId)}/typing`, {
+          thread_root_id: threadRootId || null,
+        }).catch(() => {});
       }
     } catch {}
   }
@@ -131,18 +145,25 @@ export async function startBridge(cfg) {
     if (map.size === 0) peerTyping.delete(roomKey);
   }
 
-  function isPeerTypingInRoom(roomKey) {
+  async function isPeerTypingInRoom(roomKey) {
     const map = peerTyping.get(roomKey);
-    if (!map) return false;
-    const now = Date.now();
-    for (const [uid, exp] of map.entries()) {
-      if (exp <= now) map.delete(uid);
-    }
-    if (map.size === 0) {
+    if (map) {
+      const now = Date.now();
+      for (const [uid, exp] of map.entries()) {
+        if (exp <= now) map.delete(uid);
+      }
+      if (map.size > 0) return true;
       peerTyping.delete(roomKey);
+    }
+    try {
+      const { channelId, threadRootId } = parseRoomKey(roomKey);
+      const qs = threadRootId ? `?thread_root_id=${encodeURIComponent(threadRootId)}` : "";
+      const raw = await api("GET", `/v1/channels/${encodeURIComponent(channelId)}/typing${qs}`);
+      const typers = Array.isArray(raw?.typers) ? raw.typers : [];
+      return typers.some((t) => String(t.user_id) !== selfUser?.id);
+    } catch {
       return false;
     }
-    return true;
   }
 
   async function api(method, route, body = undefined) {
@@ -201,7 +222,7 @@ export async function startBridge(cfg) {
     return ch || { id: channelId, kind: "public", name: channelId, member_ids: [] };
   }
 
-  async function fetchBackfill(channelId, threadRootId, excludeIds) {
+  async function fetchBackfill(channelId, threadRootId, excludeIds, beforeCreatedAt = "") {
     const key = `${channelId}:${threadRootId || "main"}`;
     if (backfilledRooms.has(key)) return [];
     backfilledRooms.add(key);
@@ -217,6 +238,7 @@ export async function startBridge(cfg) {
       }
       return list
         .filter((m) => m?.id && !excludeIds.has(String(m.id)))
+        .filter((m) => !beforeCreatedAt || !m.created_at || String(m.created_at) < beforeCreatedAt)
         .sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")))
         .slice(-cfg.historyLimit)
         .map((m) => {
@@ -228,6 +250,46 @@ export async function startBridge(cfg) {
     } catch {
       return [];
     }
+  }
+
+  async function fetchLiveRoomSnapshot(channelId, threadRootId, items, historyLines = []) {
+    const itemIds = new Set(items.map((i) => i.msgId));
+    const historySet = new Set(historyLines);
+    const oldestCreatedAt = items.map((i) => i.createdAt).filter(Boolean).sort()[0] || "";
+    let roomUpdateLines = [];
+    let activeTypers = [];
+    try {
+      const qs = threadRootId ? `?thread_root_id=${encodeURIComponent(threadRootId)}` : "";
+      const [msgs, typingRaw] = await Promise.all([
+        threadRootId
+          ? api("GET", `/v1/messages/${encodeURIComponent(threadRootId)}?include_thread=true`).then((d) => [
+              ...(d?.message ? [d.message] : []),
+              ...(Array.isArray(d?.replies) ? d.replies : []),
+            ])
+          : api("GET", `/v1/channels/${encodeURIComponent(channelId)}/messages?limit=15`).then((raw) =>
+              Array.isArray(raw) ? raw : raw?.messages || [],
+            ),
+        api("GET", `/v1/channels/${encodeURIComponent(channelId)}/typing${qs}`).catch(() => ({ typers: [] })),
+      ]);
+      const recent = msgs
+        .filter((m) => m?.id && !itemIds.has(String(m.id)))
+        .filter((m) => !oldestCreatedAt || !m.created_at || String(m.created_at) >= oldestCreatedAt)
+        .sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")));
+      roomUpdateLines = recent
+        .slice(-8)
+        .map((m) => {
+          const aid = m.author_id || m.sender_id || "";
+          const txt = String(m.plain_text || m.text || "").trim();
+          if (!txt || isInternalNotice(txt)) return "";
+          return `- ${formatUser(aid)}: ${txt}`;
+        })
+        .filter((line) => line && !historySet.has(line));
+      const typers = Array.isArray(typingRaw?.typers) ? typingRaw.typers : [];
+      activeTypers = typers
+        .filter((t) => String(t.user_id) !== selfUser?.id)
+        .map((t) => `${t.display_name || t.handle} (@${t.handle})`);
+    } catch {}
+    return { roomUpdateLines, activeTypers };
   }
 
   function enqueueRoom(roomKey, fn) {
@@ -255,7 +317,13 @@ export async function startBridge(cfg) {
 
     const participants = (ch.member_ids || []).map((id) => formatUser(id));
     const excludeIds = new Set(items.map((i) => i.msgId));
-    const historyLines = isDirect ? [] : await fetchBackfill(channelId, threadRootId, excludeIds);
+    const oldestCreatedAt = items.map((i) => i.createdAt).filter(Boolean).sort()[0] || "";
+    const historyLines = isDirect
+      ? []
+      : await fetchBackfill(channelId, threadRootId, excludeIds, oldestCreatedAt);
+    const { roomUpdateLines, activeTypers } = isDirect
+      ? { roomUpdateLines: [], activeTypers: [] }
+      : await fetchLiveRoomSnapshot(channelId, threadRootId, items, historyLines);
 
     const isBatch = items.length > 1;
     const bodyText = isBatch
@@ -282,6 +350,8 @@ export async function startBridge(cfg) {
           threadRootId,
           body: bodyText,
           historyLines,
+          roomUpdateLines,
+          activeTypers,
           isBatch,
           isSessionInit,
           membersUpdated,
@@ -351,6 +421,7 @@ export async function startBridge(cfg) {
       client_mutation_id: randomUUID(),
       attachments: [],
     });
+    lastSpokeAt.set(roomKey, Date.now());
 
     if (targetThread) {
       participatedThreads.add(`${channelId}:${targetThread}`);
@@ -377,7 +448,7 @@ export async function startBridge(cfg) {
     (roomKey, items) => {
       void enqueueRoom(roomKey, () => processBatch(roomKey, items));
     },
-    { typingHoldMaxMs: cfg.typingHoldMaxMs, isPeerTyping: isPeerTypingInRoom, initialJitterMaxMs: cfg.initialJitterMaxMs },
+    { typingHoldMaxMs: cfg.typingHoldMaxMs, isPeerTyping: isPeerTypingInRoom },
   );
 
   function shouldWake(ch, threadRootId, mentioned) {
@@ -416,7 +487,8 @@ export async function startBridge(cfg) {
     }
     const threadRootId = msg.thread_root_id ? String(msg.thread_root_id) : null;
     const mentionedHandles = extractMentionedHandles(plainText);
-    const mentioned = isMentioned(plainText, selfUser.handle, msg.body, selfUser.id);
+    const directMention = isDirectMention(plainText, selfUser.handle, msg.body, selfUser.id);
+    const mentioned = directMention || isMentioned(plainText, selfUser.handle, msg.body, selfUser.id);
 
     if (!shouldWake(ch, threadRootId, mentioned)) return;
 
@@ -429,6 +501,8 @@ export async function startBridge(cfg) {
       text: plainText,
       mentionedHandles,
       mentioned,
+      directMention,
+      createdAt: String(msg.created_at || ""),
     };
 
     const isDirect = String(ch.kind) === "direct";
@@ -438,7 +512,15 @@ export async function startBridge(cfg) {
     if (isDirect) {
       void enqueueRoom(roomKey, () => processBatch(roomKey, [item]));
     } else {
-      coalescer.push(roomKey, item, { urgent: mentioned });
+      const recentlyParticipated = Date.now() - (lastSpokeAt.get(roomKey) ?? 0) < 300_000;
+      const delayMs = computeStaggerDelayMs({
+        isDirect: false,
+        isDirectMention: directMention,
+        recentlyParticipated,
+        minMs: cfg.staggerMinMs,
+        maxMs: cfg.staggerMaxMs,
+      });
+      coalescer.push(roomKey, item, { urgent: directMention, delayMs });
     }
   }
 
